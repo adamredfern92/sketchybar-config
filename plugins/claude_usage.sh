@@ -7,23 +7,41 @@ set_auth_needed() {
   sketchybar --set claude_7d_pct icon="↻"
 }
 
-# Get the short-lived OAuth token from Claude Code, if not expired
-CREDENTIALS=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
-if [ -n "$CREDENTIALS" ]; then
-  ACCESS_TOKEN=$(echo "$CREDENTIALS" | python3 -c "
-import sys, json, time
+# Get the short-lived OAuth token from Claude Code. If it has expired (Claude Code
+# only refreshes it while running), refresh it ourselves with the refresh token and
+# write the rotated credentials back to the keychain so Claude Code stays logged in.
+ACCESS_TOKEN=$(python3 -c "
+import json, subprocess, time, urllib.request
+
+SERVICE   = 'Claude Code-credentials'
+CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
+TOKEN_URL = 'https://platform.claude.com/v1/oauth/token'
+
+def keychain(*args):
+    return subprocess.run(['security', *args], capture_output=True, text=True, check=True).stdout
+
 try:
-  d = json.loads(sys.stdin.read())
-  oauth = d['claudeAiOauth']
-  expires_ms = oauth.get('expiresAt', 0)
-  if expires_ms > int(time.time() * 1000):
+    d = json.loads(keychain('find-generic-password', '-s', SERVICE, '-w'))
+    oauth = d['claudeAiOauth']
+    # Refresh when expired or within 5 minutes of expiry
+    if oauth.get('expiresAt', 0) <= int(time.time() * 1000) + 300_000:
+        req = urllib.request.Request(TOKEN_URL, method='POST',
+            headers={'Content-Type': 'application/json', 'User-Agent': 'claude-code/2.1'},
+            data=json.dumps({'grant_type': 'refresh_token',
+                             'refresh_token': oauth['refreshToken'],
+                             'client_id': CLIENT_ID}).encode())
+        r = json.load(urllib.request.urlopen(req, timeout=10))
+        oauth['accessToken']  = r['access_token']
+        oauth['refreshToken'] = r.get('refresh_token', oauth['refreshToken'])
+        oauth['expiresAt']    = int(time.time() * 1000) + int(r['expires_in']) * 1000
+        acct = [l for l in keychain('find-generic-password', '-s', SERVICE).splitlines() if '\"acct\"' in l][0].split('=', 1)[1].strip('\"')
+        keychain('add-generic-password', '-U', '-a', acct, '-s', SERVICE, '-X', json.dumps(d).encode().hex())
     print(oauth['accessToken'])
 except Exception:
-  pass
+    pass
 " 2>/dev/null)
-fi
 
-# Nothing usable — show auth prompt (run 'claude' once to refresh the token)
+# Nothing usable — show auth prompt (run 'claude' and /login to fix)
 if [ -z "$ACCESS_TOKEN" ]; then
   set_auth_needed
   exit 0
